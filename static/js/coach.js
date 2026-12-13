@@ -99,8 +99,165 @@ function undoLastDelete() {
 const $ = (id) => document.getElementById(id);
 
 let autoSaveTimer = null;
+let autoSaveRetryTimer = null;
 let isSaving = false;
+let savingPromise = null;
 let pendingSave = false;
+let lastDraftWriteTs = {};
+let pendingConflictDraft = null;
+let openDayRequestSeq = 0;
+let lastCoachFocusSyncAt = 0;
+
+function getDraftKey(dayId) {
+  return `hecthor_draft_day_${dayId}`;
+}
+
+function readLocalDraft(dayId) {
+  try {
+    const raw = localStorage.getItem(getDraftKey(dayId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.payload && typeof parsed.payload === 'object') {
+      return parsed;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function clearLocalDraft(dayId) {
+  try {
+    localStorage.removeItem(getDraftKey(dayId));
+  } catch (_) {}
+}
+
+function clearAllLocalDrafts() {
+  try {
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('hecthor_draft_day_')) toRemove.push(k);
+    }
+    toRemove.forEach((k) => localStorage.removeItem(k));
+  } catch (_) {}
+}
+
+function getDayContentStats(d) {
+  if (!d) return { wuCount: 0, partsCount: 0, partsExCount: 0, wodExCount: 0, hasText: false, totalScore: 0 };
+  const wuCount = Array.isArray(d.warmup_exercises) ? d.warmup_exercises.length : 0;
+  const partsArr = Array.isArray(d.parts) ? d.parts : [];
+  const partsCount = partsArr.length;
+  const partsExCount = partsArr.reduce((acc, p) => acc + (Array.isArray(p?.exercises) ? p.exercises.length : 0), 0);
+  const wod = d.wod || {};
+  const wodList = Array.isArray(wod.exercises) && wod.exercises.length > 0
+    ? wod.exercises
+    : (Array.isArray(wod.movements) ? wod.movements : []);
+  const wodExCount = wodList.length;
+  const wodTitleClean = (wod.title || '').trim();
+  const hasCustomWodTitle = Boolean(
+    wodTitleClean &&
+    wodTitleClean.toLowerCase() !== 'wod' &&
+    !/^wod semana \d+/i.test(wodTitleClean)
+  );
+  const hasText = Boolean(
+    (d.warmup_notes || '').trim() ||
+    (d.coaching_tips || '').trim() ||
+    (wod.rx_weights || '').trim() ||
+    (wod.scaled_weights || '').trim() ||
+    (wod.strategy || '').trim() ||
+    hasCustomWodTitle
+  );
+  const totalScore = wuCount + partsCount + partsExCount + wodExCount + (hasText ? 1 : 0);
+  return { wuCount, partsCount, partsExCount, wodExCount, hasText, totalScore };
+}
+
+function normalizeDayForCompare(d) {
+  const wod = d?.wod || {};
+  const wodEx = Array.isArray(wod.exercises) && wod.exercises.length > 0
+    ? wod.exercises
+    : (Array.isArray(wod.movements) ? wod.movements : []);
+  return JSON.stringify({
+    title: (d?.title || '').trim(),
+    warmup_type: (d?.warmup_type || 'Movilidad GROUND').trim(),
+    warmup_notes: (d?.warmup_notes || '').trim(),
+    warmup_exercises: Array.isArray(d?.warmup_exercises) ? d.warmup_exercises : [],
+    parts: Array.isArray(d?.parts) ? d.parts : [],
+    wod: {
+      title: (wod.title || '').trim(),
+      type: (wod.type || '').trim(),
+      has_time_cap: Boolean(wod.has_time_cap !== undefined ? wod.has_time_cap : (wod.time_cap && wod.time_cap.trim())),
+      time_cap: (wod.time_cap || '').trim(),
+      target_score: (wod.target_score || '').trim(),
+      rx_weights: (wod.rx_weights || '').trim(),
+      scaled_weights: (wod.scaled_weights || '').trim(),
+      strategy: (wod.strategy || '').trim(),
+      has_score: wod.has_score !== undefined ? Boolean(wod.has_score) : true,
+      score_type: wod.score_type || 'LIBRE',
+      exercises: wodEx,
+      tabata_work: Number(wod.tabata_work) || 20,
+      tabata_rest: wod.tabata_rest !== undefined ? Number(wod.tabata_rest) : 10,
+      tabata_rounds: Number(wod.tabata_rounds) || 8,
+      emom_interval: Number(wod.emom_interval) || 60,
+      emom_rounds: Number(wod.emom_rounds) || 10,
+      minutes: Number(wod.minutes) || 12,
+      no_time_cap: Boolean(wod.no_time_cap),
+    },
+    coaching_tips: (d?.coaching_tips || '').trim(),
+  });
+}
+
+function isDayPayloadSame(serverDay, draftPayload) {
+  try {
+    return normalizeDayForCompare(serverDay) === normalizeDayForCompare(draftPayload);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hideDraftConflictBanner() {
+  pendingConflictDraft = null;
+  $('dayDraftConflictBanner')?.classList.add('hidden');
+}
+
+function showDraftConflictBanner(dayId, draft, serverDay, mode = 'conflict') {
+  const banner = $('dayDraftConflictBanner');
+  if (!banner) return;
+  pendingConflictDraft = { dayId, draft, mode };
+  const dStats = getDayContentStats(draft.payload);
+  const sStats = getDayContentStats(serverDay);
+  const dateStr = draft.timestamp ? new Date(draft.timestamp).toLocaleString('es-ES') : 'reciente';
+  const titleEl = $('dayDraftConflictTitle');
+  const infoEl = $('dayDraftConflictInfo');
+  const applyBtn = $('btnApplyLocalDraft');
+  if (mode === 'unsaved_loaded') {
+    if (titleEl) titleEl.textContent = '⚠️ Cambios locales sin subir al servidor';
+    if (infoEl) {
+      infoEl.innerHTML = `Estás viendo un borrador guardado localmente en este dispositivo el <strong>${esc(dateStr)}</strong> (Warm Up: ${dStats.wuCount} · Bloques: ${dStats.partsCount} · WOD: ${dStats.wodExCount}) que todavía no se había subido al servidor.`;
+    }
+    if (applyBtn) applyBtn.textContent = '☁️ Subir ahora al servidor';
+  } else {
+    if (titleEl) titleEl.textContent = '⚠️ Borrador local diferente a la versión del servidor';
+    if (infoEl) {
+      infoEl.innerHTML = `Estás viendo la versión actual del <strong>servidor</strong> (Warm Up: ${sStats.wuCount} · Bloques: ${sStats.partsCount} · WOD: ${sStats.wodExCount}).<br/>En este dispositivo había un borrador local del <strong>${esc(dateStr)}</strong> (Warm Up: ${dStats.wuCount} · Bloques: ${dStats.partsCount} · WOD: ${dStats.wodExCount}). ¿Quieres restaurar ese borrador local y subirlo al servidor, o descartarlo?`;
+    }
+    if (applyBtn) applyBtn.textContent = '☁️ Restaurar borrador y subir al servidor';
+  }
+  banner.classList.remove('hidden');
+}
+
+async function flushPendingAutoSave() {
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+  if (savingPromise) {
+    try {
+      await savingPromise;
+    } catch (_) {}
+  }
+  if (state.currentDay && pendingSave) {
+    await doAutoSave();
+  }
+}
 
 function openModal(id) {
   $(id)?.classList.add('open');
@@ -121,9 +278,7 @@ $('videoModal').addEventListener('click', (e) => {
 // Tabs
 document.querySelectorAll('[data-tab]').forEach((btn) => {
   btn.addEventListener('click', async () => {
-    if (state.currentDay && pendingSave) {
-      await doAutoSave();
-    }
+    await flushPendingAutoSave();
     document.querySelectorAll('[data-tab]').forEach((b) => b.classList.remove('active-tab'));
     btn.classList.add('active-tab');
     ['planner', 'library', 'students', 'logs'].forEach((t) => {
@@ -610,9 +765,7 @@ async function loadMicrocycles(selectId = null) {
 }
 
 $('microcycleSelect').addEventListener('change', async (e) => {
-  if (state.currentDay && pendingSave) {
-    await doAutoSave();
-  }
+  await flushPendingAutoSave();
   if (e.target.value) {
     const id = Number(e.target.value);
     localStorage.setItem('hecthor_active_mc_id', String(id));
@@ -636,7 +789,7 @@ async function selectMicrocycle(id) {
     const savedDayId = Number(localStorage.getItem(`hecthor_active_day_${id}`));
     const weekDays = mc.days.filter((d) => d.week_number === state.selectedWeek);
     const targetDay = weekDays.find((d) => d.id === savedDayId) || weekDays[0] || mc.days[0];
-    openDayEditor(targetDay.id);
+    openDayEditor(targetDay.id, { skipServerRefresh: true });
   } else {
     $('dayEditorCard').classList.add('hidden');
   }
@@ -741,9 +894,7 @@ function renderWeekSelect() {
 }
 
 $('coachWeekSelect')?.addEventListener('change', async (e) => {
-  if (state.currentDay && pendingSave) {
-    await doAutoSave();
-  }
+  await flushPendingAutoSave();
   const w = Number(e.target.value);
   state.selectedWeek = w;
   if (state.currentMicrocycle) {
@@ -760,6 +911,7 @@ $('coachWeekSelect')?.addEventListener('change', async (e) => {
 function renderDaysGrid() {
   const mc = state.currentMicrocycle;
   const grid = $('daysGrid');
+  if (!mc || !grid) return;
   grid.innerHTML = '';
   const weekDays = (mc.days || []).filter((d) => d.week_number === state.selectedWeek);
 
@@ -767,12 +919,24 @@ function renderDaysGrid() {
     const hasGround = (d.warmup_exercises || []).some((x) =>
       (x.name || '').toLowerCase().includes('ground')
     );
+    const localDraft = readLocalDraft(d.id);
+    let hasUnsyncedDraft = false;
+    if (localDraft && localDraft.payload && !isDayPayloadSame(d, localDraft.payload)) {
+      const dStats = getDayContentStats(localDraft.payload);
+      const sStats = getDayContentStats(d);
+      if (localDraft.unsaved === true || dStats.totalScore > sStats.totalScore) {
+        hasUnsyncedDraft = true;
+      }
+    }
     const card = document.createElement('div');
     card.className = `day-card ${state.currentDay && state.currentDay.id === d.id ? 'selected' : ''}`;
     card.innerHTML = `
       <div class="row-between">
         <span class="badge">Día ${d.day_number}</span>
-        ${hasGround ? '<span class="badge badge-ground">GROUND</span>' : ''}
+        <div class="row-wrap" style="gap:4px;">
+          ${hasUnsyncedDraft ? '<span class="badge" style="background:rgba(245,158,11,0.2); color:#fbbf24; border:1px solid rgba(245,158,11,0.5);">⚠ Sin subir</span>' : ''}
+          ${hasGround ? '<span class="badge badge-ground">GROUND</span>' : ''}
+        </div>
       </div>
       <div style="font-weight:800;">${esc(d.title)}</div>
       <div class="muted">Warm Up: ${(d.warmup_exercises || []).length} mov · Bloques: ${(d.parts || []).length}</div>
@@ -785,29 +949,72 @@ function renderDaysGrid() {
   });
 }
 
-async function openDayEditor(dayId) {
-  if (state.currentDay && pendingSave && state.currentDay.id !== dayId) {
-    await doAutoSave();
+async function openDayEditor(dayId, { skipServerRefresh = false } = {}) {
+  const reqSeq = ++openDayRequestSeq;
+  if (state.currentDay && state.currentDay.id !== dayId) {
+    await flushPendingAutoSave();
   }
+  if (reqSeq !== openDayRequestSeq) return;
   const mc = state.currentMicrocycle;
-  if (mc) {
-    localStorage.setItem(`hecthor_active_day_${mc.id}`, String(dayId));
-    localStorage.setItem('hecthor_active_day_id', String(dayId));
-  }
-  const day = (mc?.days || []).find((d) => d.id === dayId);
+  if (!mc) return;
+  localStorage.setItem(`hecthor_active_day_${mc.id}`, String(dayId));
+  localStorage.setItem('hecthor_active_day_id', String(dayId));
+
+  let day = (mc.days || []).find((d) => d.id === dayId);
   if (!day) return;
-  
+
+  if (!skipServerRefresh) {
+    try {
+      const freshDay = await api(`/api/days/${dayId}`);
+      if (reqSeq !== openDayRequestSeq) return;
+      if (freshDay && freshDay.id === dayId) {
+        day = freshDay;
+        const idx = (state.currentMicrocycle?.days || []).findIndex((d) => d.id === dayId);
+        if (idx >= 0) {
+          state.currentMicrocycle.days[idx] = freshDay;
+        }
+      }
+    } catch (err) {
+      console.warn('No se pudo refrescar el día desde el servidor, usando copia en memoria:', err);
+    }
+  }
+  if (reqSeq !== openDayRequestSeq) return;
+
+  hideDraftConflictBanner();
   let effectiveDay = JSON.parse(JSON.stringify(day));
-  try {
-    const rawDraft = localStorage.getItem(`hecthor_draft_day_${dayId}`);
-    if (rawDraft) {
-      const draft = JSON.parse(rawDraft);
-      if (draft && draft.payload) {
-        effectiveDay = { ...effectiveDay, ...draft.payload };
+  const draft = readLocalDraft(dayId);
+  if (draft && draft.payload) {
+    if (isDayPayloadSame(day, draft.payload)) {
+      // Borrador idéntico al servidor: limpiar silenciosamente
+      clearLocalDraft(dayId);
+    } else {
+      const serverStats = getDayContentStats(day);
+      const draftStats = getDayContentStats(draft.payload);
+      if (draft.unsaved === true) {
+        // Borrador real sin subir en este dispositivo (ej. corte de red)
+        if (serverStats.totalScore === 0 && draftStats.totalScore > 0) {
+          effectiveDay = { ...effectiveDay, ...draft.payload };
+          showDraftConflictBanner(dayId, draft, day, 'unsaved_loaded');
+        } else {
+          showDraftConflictBanner(dayId, draft, day, 'conflict');
+        }
+      } else {
+        // Borrador heredado de versiones anteriores: nunca sobrescribir al servidor en silencio
+        if (draftStats.totalScore === 0) {
+          clearLocalDraft(dayId);
+        } else {
+          showDraftConflictBanner(dayId, draft, day, 'conflict');
+        }
       }
     }
-  } catch {}
-  
+  }
+
+  populateDayEditorUI(effectiveDay);
+}
+
+function populateDayEditorUI(effectiveDay) {
+  const mc = state.currentMicrocycle;
+  if (!mc || !effectiveDay) return;
   state.currentDay = effectiveDay;
   $('dayEditorCard').classList.remove('hidden');
   $('editorDayBadge').textContent = `MICROCICLO ${effectiveDay.week_number} · Día ${effectiveDay.day_number}`;
@@ -829,7 +1036,7 @@ async function openDayEditor(dayId) {
   const copySel = $('copyTargetDay');
   copySel.innerHTML = '';
   mc.days.forEach((other) => {
-    if (other.id !== day.id) {
+    if (other.id !== effectiveDay.id) {
       const opt = document.createElement('option');
       opt.value = other.id;
       opt.textContent = `S${other.week_number}/D${other.day_number}`;
@@ -4515,13 +4722,17 @@ function setAutoSaveStatus(status) {
 function triggerAutoSave(immediate = false) {
   if (!state.currentDay) return;
   pendingSave = true;
+  const dayId = state.currentDay.id;
+  const nowTs = Date.now();
+  lastDraftWriteTs[dayId] = nowTs;
 
-  // Persistencia local inmediata (indestructible ante recargas de página o cierres)
+  // Persistencia local inmediata mientras se sube al servidor
   try {
     const payload = buildCurrentDayPayload();
     if (payload) {
-      localStorage.setItem(`hecthor_draft_day_${state.currentDay.id}`, JSON.stringify({
-        timestamp: Date.now(),
+      localStorage.setItem(getDraftKey(dayId), JSON.stringify({
+        timestamp: nowTs,
+        unsaved: true,
         payload,
       }));
     }
@@ -4536,7 +4747,7 @@ function triggerAutoSave(immediate = false) {
   } else {
     autoSaveTimer = setTimeout(() => {
       doAutoSave();
-    }, 300);
+    }, 350);
   }
 }
 
@@ -4556,36 +4767,79 @@ function saveLocalStateSnapshot() {
 }
 
 async function doAutoSave() {
-  if (!state.currentDay || isSaving) return;
+  if (!state.currentDay) return;
+  if (isSaving && savingPromise) {
+    pendingSave = true;
+    return savingPromise;
+  }
+  const savingDayId = state.currentDay.id;
   const payload = buildCurrentDayPayload();
   if (!payload) return;
+  const saveStartedTs = lastDraftWriteTs[savingDayId] || Date.now();
+
   isSaving = true;
   pendingSave = false;
   setAutoSaveStatus('saving');
-  try {
-    await api(`/api/days/${state.currentDay.id}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    });
-    await loadExercises();
-    if ($('tab-library') && !$('tab-library').classList.contains('hidden')) renderLibrary();
-    if (state.currentMicrocycle && Array.isArray(state.currentMicrocycle.days)) {
-      const idx = state.currentMicrocycle.days.findIndex((d) => d.id === state.currentDay.id);
-      if (idx >= 0) {
-        state.currentMicrocycle.days[idx] = { ...state.currentMicrocycle.days[idx], ...payload };
+
+  const run = (async () => {
+    try {
+      await api(`/api/days/${savingDayId}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      if (autoSaveRetryTimer) {
+        clearTimeout(autoSaveRetryTimer);
+        autoSaveRetryTimer = null;
+      }
+      // Borrar borrador local una vez confirmado en el servidor (si no hubo ediciones posteriores)
+      if ((lastDraftWriteTs[savingDayId] || 0) <= saveStartedTs) {
+        clearLocalDraft(savingDayId);
+        if (pendingConflictDraft && pendingConflictDraft.dayId === savingDayId) {
+          hideDraftConflictBanner();
+        }
+      }
+      if (state.currentMicrocycle && Array.isArray(state.currentMicrocycle.days)) {
+        const idx = state.currentMicrocycle.days.findIndex((d) => d.id === savingDayId);
+        if (idx >= 0) {
+          state.currentMicrocycle.days[idx] = { ...state.currentMicrocycle.days[idx], ...payload };
+        }
+      }
+      renderDaysGrid();
+      setAutoSaveStatus('saved');
+      saveLocalStateSnapshot();
+      loadExercises().then(() => {
+        if ($('tab-library') && !$('tab-library').classList.contains('hidden')) renderLibrary();
+      }).catch(() => {});
+    } catch (err) {
+      console.error('AutoSave error:', err);
+      try {
+        localStorage.setItem(getDraftKey(savingDayId), JSON.stringify({
+          timestamp: Date.now(),
+          unsaved: true,
+          payload,
+        }));
+      } catch (_) {}
+      setAutoSaveStatus('error');
+      renderDaysGrid();
+      if (!autoSaveRetryTimer) {
+        autoSaveRetryTimer = setTimeout(() => {
+          autoSaveRetryTimer = null;
+          if (state.currentDay && state.currentDay.id === savingDayId) {
+            doAutoSave();
+          }
+        }, 5000);
+      }
+    } finally {
+      isSaving = false;
+      savingPromise = null;
+      if (pendingSave && state.currentDay) {
+        triggerAutoSave(false);
       }
     }
-    setAutoSaveStatus('saved');
-    saveLocalStateSnapshot();
-  } catch (err) {
-    console.error('AutoSave error:', err);
-    setAutoSaveStatus('error');
-  } finally {
-    isSaving = false;
-    if (pendingSave) {
-      triggerAutoSave(false);
-    }
-  }
+  })();
+
+  savingPromise = run;
+  return run;
 }
 
 // Save day manual button
@@ -4595,16 +4849,32 @@ async function saveCurrentDay() {
     clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
   }
+  if (autoSaveRetryTimer) {
+    clearTimeout(autoSaveRetryTimer);
+    autoSaveRetryTimer = null;
+  }
+  if (savingPromise) {
+    try {
+      await savingPromise;
+    } catch (_) {}
+  }
+  const savingDayId = state.currentDay.id;
+  const saveStartedTs = Math.max(Date.now(), lastDraftWriteTs[savingDayId] || 0);
   const payload = buildCurrentDayPayload();
   if (!payload) return;
   try {
-    await api(`/api/days/${state.currentDay.id}?sync_lib=1`, {
+    setAutoSaveStatus('saving');
+    await api(`/api/days/${savingDayId}?sync_lib=1`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
-    await loadExercises();
-    if ($('tab-library') && !$('tab-library').classList.contains('hidden')) renderLibrary();
+    if ((lastDraftWriteTs[savingDayId] || 0) <= saveStartedTs) {
+      clearLocalDraft(savingDayId);
+      hideDraftConflictBanner();
+    }
     pendingSave = false;
+    await loadExercises().catch(() => {});
+    if ($('tab-library') && !$('tab-library').classList.contains('hidden')) renderLibrary();
     if (state.currentMicrocycle?.id) {
       const mc = await api(`/api/microcycles/${state.currentMicrocycle.id}`);
       state.currentMicrocycle = mc;
@@ -4614,9 +4884,81 @@ async function saveCurrentDay() {
     saveLocalStateSnapshot();
     showToast('Sesión guardada correctamente');
   } catch (err) {
+    setAutoSaveStatus('error');
     showToast(err.message);
   }
 }
+
+$('btnApplyLocalDraft')?.addEventListener('click', async () => {
+  if (!pendingConflictDraft || !state.currentDay || pendingConflictDraft.dayId !== state.currentDay.id) return;
+  if (pendingConflictDraft.mode !== 'unsaved_loaded') {
+    const merged = { ...state.currentDay, ...pendingConflictDraft.draft.payload };
+    populateDayEditorUI(merged);
+  }
+  await saveCurrentDay();
+});
+
+$('btnDiscardLocalDraft')?.addEventListener('click', async () => {
+  if (!pendingConflictDraft) return;
+  const targetId = pendingConflictDraft.dayId;
+  clearLocalDraft(targetId);
+  hideDraftConflictBanner();
+  pendingSave = false;
+  await openDayEditor(targetId, { skipServerRefresh: false });
+  renderDaysGrid();
+  showToast('Borrador local descartado. Mostrando versión del servidor.');
+});
+
+window.addEventListener('online', () => {
+  if (state.currentDay) {
+    const draft = readLocalDraft(state.currentDay.id);
+    if (draft && draft.unsaved === true) {
+      doAutoSave();
+    }
+  }
+});
+
+async function syncCoachFromServerOnFocus() {
+  if (!state.currentMicrocycle?.id || isSaving || pendingSave) return;
+  const now = Date.now();
+  if (now - lastCoachFocusSyncAt < 4000) return;
+  lastCoachFocusSyncAt = now;
+  try {
+    const mcId = state.currentMicrocycle.id;
+    const freshMc = await api(`/api/microcycles/${mcId}`);
+    if (!freshMc || freshMc.id !== state.currentMicrocycle?.id || isSaving || pendingSave) return;
+
+    const prevDaysStr = JSON.stringify(state.currentMicrocycle.days || []);
+    const nextDaysStr = JSON.stringify(freshMc.days || []);
+    if (prevDaysStr === nextDaysStr) return;
+
+    const curDayId = state.currentDay?.id;
+    const prevCurDay = curDayId ? (state.currentMicrocycle.days || []).find((d) => d.id === curDayId) : null;
+    const nextCurDay = curDayId ? (freshMc.days || []).find((d) => d.id === curDayId) : null;
+
+    state.currentMicrocycle = freshMc;
+    renderDaysGrid();
+
+    if (curDayId && nextCurDay && JSON.stringify(prevCurDay || {}) !== JSON.stringify(nextCurDay)) {
+      const activeEl = document.activeElement;
+      const isTyping = activeEl && $('dayEditorCard')?.contains(activeEl) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+      const draft = readLocalDraft(curDayId);
+      if (!isTyping && (!draft || draft.unsaved !== true)) {
+        await openDayEditor(curDayId, { skipServerRefresh: true });
+        showToast('🔄 Sesión sincronizada desde el servidor');
+      }
+    }
+  } catch (_) {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    syncCoachFromServerOnFocus();
+  }
+});
+window.addEventListener('focus', () => {
+  syncCoachFromServerOnFocus();
+});
 
 $('btnSaveDay')?.addEventListener('click', saveCurrentDay);
 $('btnSaveDayBottom')?.addEventListener('click', saveCurrentDay);
@@ -4652,7 +4994,7 @@ window.addEventListener('beforeunload', () => {
     const payload = buildCurrentDayPayload();
     if (payload) {
       try {
-        const token = getAuthToken();
+        const token = getAuthToken('coach');
         const headers = { 'Content-Type': 'application/json' };
         if (token) headers['Authorization'] = `Bearer ${token}`;
         fetch(`/api/days/${state.currentDay.id}`, {
@@ -4730,6 +5072,7 @@ $('backupFileInput')?.addEventListener('change', async (e) => {
       body: JSON.stringify(data),
     });
     if (statusEl) statusEl.innerHTML = `✅ <strong style="color:#22c55e;">Restaurado con éxito</strong>: ${res.imported_microcycles} mesociclos, ${res.imported_days} días y ${res.imported_exercises} ejercicios.`;
+    clearAllLocalDrafts();
     showToast('¡Copia de seguridad restaurada correctamente!');
     await loadMicrocycles();
     await loadLibrary();
@@ -4757,6 +5100,7 @@ $('btnRestoreLocalBackup')?.addEventListener('click', async () => {
         body: JSON.stringify(payload),
       });
       showToast(`¡Copia local restaurada! (${res.imported_microcycles} mesociclos, ${res.imported_days} días)`);
+      clearAllLocalDrafts();
       await loadMicrocycles();
       $('backupModal')?.classList.remove('open');
     }
@@ -4773,6 +5117,7 @@ $('btnRestoreServerAutoBackup')?.addEventListener('click', async () => {
     const res = await api('/api/backup/auto-restore', { method: 'POST' });
     showToast(`¡Copia del servidor restaurada con éxito! (${res.restored_microcycles} mesociclos, ${res.restored_days} días)`);
     if (statusEl) statusEl.textContent = `Restaurado: ${res.restored_microcycles} mesociclos, ${res.restored_days} días.`;
+    clearAllLocalDrafts();
     await loadMicrocycles();
     $('backupModal')?.classList.remove('open');
   } catch (err) {
@@ -4790,6 +5135,7 @@ $('btnCopyDay').addEventListener('click', async () => {
     await api(`/api/days/copy?source_day_id=${state.currentDay.id}&target_day_id=${targetId}`, {
       method: 'POST',
     });
+    clearLocalDraft(targetId);
     const mc = await api(`/api/microcycles/${state.currentMicrocycle.id}`);
     state.currentMicrocycle = mc;
     renderDaysGrid();

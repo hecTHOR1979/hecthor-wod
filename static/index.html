@@ -8,7 +8,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon-192.png" type="image/png" />
   <link rel="apple-touch-icon" href="/icon-512.png" />
-  <link rel="stylesheet" href="/static/css/app.css?v=96" />
+  <link rel="stylesheet" href="/static/css/app.css?v=97" />
 </head>
 <body class="coach-page">
   <header class="topbar">
@@ -104,6 +104,15 @@
             <button class="btn btn-sm" id="btnUndoDelete" type="button" disabled style="opacity:0.45;" title="Deshacer movimientos eliminados (hasta 10)">↩️ Deshacer (0)</button>
             <button class="btn btn-sm btn-celeste-matte" id="btnCoachPrintDay" type="button" title="Imprimir o guardar la sesión del día en PDF">🖨️ Imprimir / Guardar en PDF</button>
             <button class="btn btn-primary" id="btnSaveDay">💾 Guardar Sesión</button>
+          </div>
+        </div>
+
+        <div id="dayDraftConflictBanner" class="hidden" style="margin:10px 0 14px; padding:12px 14px; border-radius:8px; background:rgba(245,158,11,0.14); border:1.5px solid #f59e0b; color:#ffffff;">
+          <div style="font-weight:800; color:#fbbf24; margin-bottom:4px;" id="dayDraftConflictTitle">⚠️ Borrador local pendiente en este dispositivo</div>
+          <div style="font-size:0.86rem; color:#f8fafc; margin-bottom:10px;" id="dayDraftConflictInfo"></div>
+          <div class="row-wrap" style="gap:8px;">
+            <button class="btn btn-primary btn-sm" id="btnApplyLocalDraft" type="button" style="font-weight:800;">☁️ Restaurar borrador y subir al servidor</button>
+            <button class="btn btn-outline btn-sm" id="btnDiscardLocalDraft" type="button" style="font-weight:700;">🗑️ Descartar borrador (mantener servidor)</button>
           </div>
         </div>
 
@@ -885,6 +894,6 @@
   <datalist id="libraryExercisesDatalist"></datalist>
 
   <div id="toast" class="toast"></div>
-  <script type="module" src="/static/js/coach.js?v=96"></script>
+  <script type="module" src="/static/js/coach.js?v=97"></script>
 </body>
 </html>

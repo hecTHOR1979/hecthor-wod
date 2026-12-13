@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thr-plan-v96';
+const CACHE_NAME = 'thr-plan-v97';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
